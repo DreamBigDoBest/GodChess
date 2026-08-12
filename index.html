@@ -1142,11 +1142,13 @@ document.getElementById('btn-exit-confirm').addEventListener('click', function()
     document.getElementById('overlay-voice').classList.add('hidden');
     if (GSTATE.gameStatus === 'playing') {
         /* Clean up voice recording & reveal timer before leaving */
-        _recSessionId++; // invalidate stale voice callbacks
+        _recSessionId++; // cancel recording session + any in-flight processAudioBlob API call
         if(GSTATE.isRecording){
             GSTATE.isRecording=false;
-            _recFinal='';
-            if(_recognition){ try{_recognition.abort();}catch(_e){} _recognition=null; }
+            _mrChunks=[];
+            if(_mrStream){ _mrStream.getTracks().forEach(function(t){t.stop();}); _mrStream=null; }
+            var _og=_mrRecorder; _mrRecorder=null;
+            if(_og&&_og.state!=='inactive'){ try{_og.stop();}catch(_e){} }
         }
         _voiceProcessing=false;
         setVoiceStatus('idle');
@@ -1622,13 +1624,15 @@ function speak(text){
 ══════════════════════════════════════════ */
 function startGame(){
     /* ── Cleanup from any previous game ── */
-    _recSessionId++; // invalidate any stale voice callbacks from the previous game
+    _recSessionId++; // cancel current recording session + any in-flight processAudioBlob
     if(GSTATE.isRecording){
         GSTATE.isRecording=false;
-        _recFinal='';
-        if(_recognition){ try{_recognition.abort();}catch(_e){} _recognition=null; }
+        _mrChunks=[];
+        if(_mrStream){ _mrStream.getTracks().forEach(function(t){t.stop();}); _mrStream=null; }
+        var _og=_mrRecorder; _mrRecorder=null;
+        if(_og&&_og.state!=='inactive'){ try{_og.stop();}catch(_e){} }
     }
-    if(GSTATE.revealTimer){ clearInterval(GSTATE.revealTimer); GSTATE.revealTimer=null; }
+    _voiceProcessing=false; // safety net: reset in case API call outlived the previous game{ clearInterval(GSTATE.revealTimer); GSTATE.revealTimer=null; }
     var _rb=document.getElementById('btn-reveal');
     if(_rb){ _rb.textContent='👁 Reveal'; _rb.disabled=false; _rb.classList.remove('counting'); }
 
@@ -1675,6 +1679,8 @@ function renderGameBoard(lastMv){
 }
 
 function executeMove(mv,isAI){
+    /* Guard: exit-confirm can fire during the 300ms animation window */
+    if(GSTATE.gameStatus!=='playing') return;
     var b=GSTATE.board, fr=mv[0],fc=mv[1],tr=mv[2],tc=mv[3];
     var pieceVal=b[fr][fc];
     var nota=genNotation(b,fr,fc,tr,tc);
@@ -1766,11 +1772,13 @@ function endGame(winner,reason){
     document.getElementById('overlay-voice').classList.add('hidden');
     document.getElementById('overlay-exit').classList.add('hidden');
     /* Stop any active voice recording immediately */
-    _recSessionId++; // invalidate stale voice callbacks before stopping
+    _recSessionId++; // cancel recording session + any in-flight processAudioBlob API call
     if(GSTATE.isRecording){
         GSTATE.isRecording=false;
-        _recFinal='';
-        if(_recognition){ try{_recognition.abort();}catch(_e){} _recognition=null; }
+        _mrChunks=[];
+        if(_mrStream){ _mrStream.getTracks().forEach(function(t){t.stop();}); _mrStream=null; }
+        var _og=_mrRecorder; _mrRecorder=null;
+        if(_og&&_og.state!=='inactive'){ try{_og.stop();}catch(_e){} }
     }
     _voiceProcessing=false; // unblock in case API call was in-flight
     setVoiceStatus('idle');
@@ -1894,97 +1902,102 @@ function setVoiceStatus(state,text){
     var sp=document.getElementById('btn-speak');
     if(sp) sp.classList.toggle('recording',state==='recording');
 }
-/* SpeechRecognition-based recording (no auto-stop, pinyin-aware) */
-var _SR=window.SpeechRecognition||window.webkitSpeechRecognition||null;
-var _recognition=null;
-var _recFinal='';
-/* _recSessionId: incremented on every start/stop so stale onend/onerror callbacks
-   from a previous session can detect they are stale and exit immediately.
-   Root-cause fix: without this, a stopped session's onend fires AFTER the new
-   session has already begun, sees GSTATE.isRecording=true, and crashes it. */
-var _recSessionId=0;
-function startVoiceRec(){
+/* ─── MediaRecorder voice capture ────────────────────────────────────────────
+   Replaces browser SpeechRecognition entirely.
+   • No silence-timeout: records until user taps stop, no matter how long pauses.
+   • No language mixing: raw audio goes to AI, not through browser zh-CN STT.
+   • Gemini: single call (audio → pinyin directly, bypasses Chinese-char step).
+   • OpenAI: Whisper (audio → zh text, language forced) → GPT (text → pinyin).
+
+   Session guard (_recSessionId):
+     Incremented by startVoiceRec (new session) AND by all cancel paths
+     (endGame / startGame / exit-confirm). onstop and processAudioBlob
+     both capture mySession at creation time and bail if it no longer matches,
+     preventing stale callbacks from running after game end or a new recording
+     starts before the API call from the previous one resolves. */
+var _mrRecorder = null;   // active MediaRecorder instance
+var _mrStream   = null;   // MediaStream from getUserMedia (keeps mic open)
+var _mrChunks   = [];     // buffered audio data
+var _mrMimeType = '';     // container format selected at startVoiceRec
+var _recSessionId = 0;    // session counter — see note above
+
+async function startVoiceRec(){
     if(GSTATE.isRecording) return;
-    if(!_SR){ showToast('Browser speech recognition not supported. Use Chrome/Edge.',4000); return; }
-    _recFinal='';
-    var mySession=++_recSessionId; // stamp for THIS recording lifetime
-    var rec=new _SR();
-    _recognition=rec;
-    rec.lang='zh-CN';
-    rec.continuous=true;
-    rec.interimResults=true;
-    rec.maxAlternatives=1;
-    rec.onresult=function(e){
-        if(mySession!==_recSessionId) return; // stale session — discard
-        var fin='',interim='';
-        for(var i=e.resultIndex;i<e.results.length;i++){
-            if(e.results[i].isFinal) fin+=e.results[i][0].transcript;
-            else interim+=e.results[i][0].transcript;
-        }
-        _recFinal+=fin;
-        var display=(_recFinal+interim).trim()||'…';
-        setVoiceStatus('recording','🔴 '+display+' | 再次点击停止');
-    };
-    rec.onerror=function(e){
-        if(mySession!==_recSessionId) return; // stale session — discard
-        if(e.error==='no-speech') return; // silence — will restart in onend
-        GSTATE.isRecording=false;
-        setVoiceStatus('err','语音识别错误: '+e.error);
-        setTimeout(function(){ if(mySession===_recSessionId) setVoiceStatus('idle'); },3000);
-    };
-    rec.onend=function(){
-        if(mySession!==_recSessionId) return; // stale session — do NOT restart or process
-        if(GSTATE.isRecording){
-            // Browser auto-ended (silence timeout) — restart the SAME session
-            try{ rec.start(); }catch(_e){
-                GSTATE.isRecording=false;
-                if(_recFinal.trim()) processTranscript(_recFinal.trim());
-                else setVoiceStatus('idle');
-            }
-        }
-    };
-    GSTATE.isRecording=true;
-    try{ rec.start(); }catch(e){
-        GSTATE.isRecording=false;
-        _recSessionId++; // invalidate immediately so no callbacks fire
-        showToast('无法启动语音识别: '+e.message,3000); return;
+    /* Block new recording while a previous clip's API call is still in-flight.
+       Without this guard, tapping again during 'processing' state would:
+       1. Bump _recSessionId → silently cancel the in-flight API call
+       2. Overwrite 'processing' status with 'recording' (confusing overlay state) */
+    if(_voiceProcessing){ showToast('正在处理上一条指令，请稍候… Still processing',2000); return; }
+    if(!window.MediaRecorder||!navigator.mediaDevices){
+        showToast('此浏览器不支持录音 — 请使用Chrome/Edge/Safari',4000); return;
     }
-    playTone(880,0.12,'sine'); // start beep
-    setVoiceStatus('recording');
+    var mySession=++_recSessionId; /* bump: invalidates any prior session */
+    try{
+        var stream=await navigator.mediaDevices.getUserMedia({audio:true,video:false});
+        /* getUserMedia is async — check session is still valid before proceeding */
+        if(mySession!==_recSessionId){ stream.getTracks().forEach(function(t){t.stop();}); return; }
+
+        var preferred=['audio/webm;codecs=opus','audio/webm','audio/ogg;codecs=opus','audio/mp4'];
+        var mt=preferred.find(function(t){return MediaRecorder.isTypeSupported(t);})||'';
+        var rec=mt?new MediaRecorder(stream,{mimeType:mt}):new MediaRecorder(stream);
+        _mrMimeType=rec.mimeType||mt||'audio/webm';
+        _mrChunks=[]; _mrStream=stream; _mrRecorder=rec;
+
+        rec.ondataavailable=function(e){ if(e.data&&e.data.size>0) _mrChunks.push(e.data); };
+        rec.onstop=function(){
+            /* Always release mic immediately — even on cancel */
+            if(_mrStream){ _mrStream.getTracks().forEach(function(t){t.stop();}); _mrStream=null; }
+            if(mySession!==_recSessionId){ _mrChunks=[]; return; } /* cancelled — discard */
+            var chunks=_mrChunks.slice(); _mrChunks=[];
+            if(!chunks.length){ setVoiceStatus('idle'); return; }
+            var blob=new Blob(chunks,{type:_mrMimeType.split(';')[0]||'audio/webm'});
+            processAudioBlob(blob,_mrMimeType,mySession);
+        };
+
+        rec.start(300); /* collect a chunk every 300 ms */
+        GSTATE.isRecording=true;
+        playTone(880,0.12,'sine');
+        setVoiceStatus('recording');
+    }catch(e){
+        if(mySession===_recSessionId){ /* not already cancelled */
+            showToast('无法访问麦克风: '+(e.message||e.name)+' — 请检查麦克风权限',4000);
+        }
+    }
 }
+
 function stopVoiceRec(){
-    if(!GSTATE.isRecording||!_recognition) return;
-    _recSessionId++; // ← must come FIRST: invalidates ALL pending onend/onerror/onresult
+    /* User-initiated stop — session stays valid so processAudioBlob will run */
+    if(!GSTATE.isRecording||!_mrRecorder) return;
     GSTATE.isRecording=false;
-    var rec=_recognition;
-    _recognition=null;
-    try{ rec.stop(); }catch(_){}
-    playTone(440,0.14,'sine'); // stop beep (lower pitch)
-    var text=_recFinal.trim();
-    _recFinal='';
-    if(text){ processTranscript(text); }
-    else{ setVoiceStatus('err','没听到内容 — 请再试'); setTimeout(function(){setVoiceStatus('idle');},2500); }
+    playTone(440,0.14,'sine');
+    var rec=_mrRecorder; _mrRecorder=null;
+    if(rec.state!=='inactive'){ try{rec.stop();}catch(_){} /* triggers rec.onstop */ }
+    else{
+        if(_mrStream){ _mrStream.getTracks().forEach(function(t){t.stop();}); _mrStream=null; }
+        setVoiceStatus('idle');
+    }
 }
+
 var _voiceProcessing=false;
-async function processTranscript(transcript){
-    /* Guard: only process when it's actively the user's turn */
-    if(GSTATE.gameStatus!=='playing'||GSTATE.turn!==GSTATE.userColor){
+async function processAudioBlob(blob,mimeType,session){
+    /* Stale-session or wrong-turn guard */
+    if(session!==_recSessionId||GSTATE.gameStatus!=='playing'||GSTATE.turn!==GSTATE.userColor){
         setVoiceStatus('idle'); return;
     }
-    /* Guard: prevent parallel API calls from rapid taps */
+    /* Mutex: prevent parallel API calls */
     if(_voiceProcessing){ setVoiceStatus('idle'); return; }
     _voiceProcessing=true;
     setVoiceStatus('processing','解析中…');
     document.getElementById('overlay-voice').classList.remove('hidden');
-    document.getElementById('ov-voice-title').textContent='解析指令…';
-    document.getElementById('ov-voice-sub').textContent='"'+transcript+'"';
+    document.getElementById('ov-voice-title').textContent='解析语音…';
+    document.getElementById('ov-voice-sub').textContent='正在识别…';
     try{
         var model=GSTATE.model, apiKey=getActiveKey(model);
         if(!apiKey) throw new Error('No API key');
-        var result=await interpretMove(transcript,model,apiKey);
+        var result=await interpretMoveFromAudio(blob,mimeType,model,apiKey);
         document.getElementById('overlay-voice').classList.add('hidden');
-        /* Re-check: game may have ended while API call was in-flight */
-        if(GSTATE.gameStatus!=='playing'||GSTATE.turn!==GSTATE.userColor){
+        /* Post-await: stale-session + turn guard */
+        if(session!==_recSessionId||GSTATE.gameStatus!=='playing'||GSTATE.turn!==GSTATE.userColor){
             setVoiceStatus('idle'); return;
         }
         if(!result||result.error){
@@ -1995,11 +2008,13 @@ async function processTranscript(transcript){
         var mv=result.move;
         var legal=userLegalMoves(GSTATE.board,GSTATE.userColor);
         var matched=null;
-        for(var i=0;i<legal.length;i++){ if(legal[i][0]===mv[0]&&legal[i][1]===mv[1]&&legal[i][2]===mv[2]&&legal[i][3]===mv[3]){ matched=legal[i]; break; } }
+        for(var i=0;i<legal.length;i++){
+            if(legal[i][0]===mv[0]&&legal[i][1]===mv[1]&&legal[i][2]===mv[2]&&legal[i][3]===mv[3]){ matched=legal[i]; break; }
+        }
         if(!matched){ setVoiceStatus('err','不合规 — 走法不符合规则'); speak('不合规'); setTimeout(function(){setVoiceStatus('idle');},3000); return; }
         var nota=genNotation(GSTATE.board,mv[0],mv[1],mv[2],mv[3]);
         setVoiceStatus('ok','✓ '+nota);
-        playTone(1320,0.18,'triangle'); // move-accepted tone
+        playTone(1320,0.18,'triangle');
         setTimeout(function(){setVoiceStatus('idle');},2000);
         animatePieceMove(matched,function(){ executeMove(matched,false); });
     }catch(err){
@@ -2010,52 +2025,101 @@ async function processTranscript(transcript){
         _voiceProcessing=false;
     }
 }
-async function processVoiceBlob(blob,mType){
-    setVoiceStatus('processing','解析中…');
-    document.getElementById('overlay-voice').classList.remove('hidden');
-    try{
-        var model=GSTATE.model, apiKey=getActiveKey(model);
-        if(!apiKey) throw new Error('No API key');
-        var transcript=await transcribeAudio(blob,mType,model,apiKey);
-        if(!transcript||!transcript.trim()) throw new Error('No speech detected');
-        document.getElementById('ov-voice-sub').textContent='"'+transcript.trim()+'"';
-        var result=await interpretMove(transcript.trim(),model,apiKey);
-        document.getElementById('overlay-voice').classList.add('hidden');
-        if(!result||result.error){ var re=result?result.error:'无法理解'; setVoiceStatus('err','不合规: '+re); speak('不合规'); setTimeout(function(){setVoiceStatus('idle');},3000); return; }
-        var mv=result.move;
-        var legal=userLegalMoves(GSTATE.board,GSTATE.userColor);
-        var matched=null;
-        for(var i=0;i<legal.length;i++){ if(legal[i][0]===mv[0]&&legal[i][1]===mv[1]&&legal[i][2]===mv[2]&&legal[i][3]===mv[3]){ matched=legal[i]; break; } }
-        if(!matched){ setVoiceStatus('err','不合规 — 该走法不符合规则'); speak('不合规'); setTimeout(function(){setVoiceStatus('idle');},3000); return; }
-        var nota=genNotation(GSTATE.board,mv[0],mv[1],mv[2],mv[3]);
-        setVoiceStatus('ok','✓ '+nota); setTimeout(function(){setVoiceStatus('idle');},2000);
-        animatePieceMove(matched,function(){ executeMove(matched,false); });
-    }catch(err){
-        document.getElementById('overlay-voice').classList.add('hidden');
-        setVoiceStatus('err','错误: '+(err.message||'处理失败'));
-        setTimeout(function(){setVoiceStatus('idle');},3000);
-    }
-}
 function blobToBase64(blob){ return new Promise(function(res,rej){ var rd=new FileReader(); rd.onload=function(){res(rd.result.split(',')[1]);}; rd.onerror=rej; rd.readAsDataURL(blob); }); }
-async function transcribeAudio(blob,mType,model,apiKey){
-    return model==='gemini'?await _geminiTranscribe(blob,mType,apiKey):await _whisperTranscribe(blob,mType,apiKey);
-}
 var _GBASE='https://generativelanguage.googleapis.com';
 var _GMID='gemini-3.5-flash';
-async function _geminiTranscribe(blob,mType,apiKey){
-    var mime=(mType||'').split(';')[0].trim()||'audio/webm';
+/* Gemini: audio → pinyin in one round-trip — prompt forbids Chinese chars and
+   English so the model outputs raw phonetic syllables without 'correcting' them. */
+async function _geminiPinyinFromAudio(blob,mime,apiKey){
     var b64=await blobToBase64(blob);
-    var body={contents:[{parts:[{inline_data:{mime_type:mime,data:b64}},{text:'Transcribe the audio. Output only the transcribed text.'}]}],generationConfig:{maxOutputTokens:256,temperature:0}};
-    var r=await fetch(_GBASE+'/v1beta/models/'+_GMID+':generateContent?key='+encodeURIComponent(apiKey),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+    var prompt=
+        'Audio contains one Chinese chess move spoken in Mandarin.\n'+
+        'Output ONLY the Mandarin pinyin of what you hear (no tones, lowercase, space-separated).\n'+
+        'Rules:\n'+
+        '• Do NOT output Chinese characters or English words.\n'+
+        '• Do NOT correct or interpret — pure phonetics only.\n'+
+        '• Output exactly the syllables you hear, e.g.:\n'+
+        '    pao er ping wu\n'+
+        '    qian che jin er\n'+
+        '    ma qi jin ba\n'+
+        '    hou pao ping wu';
+    var body={
+        contents:[{parts:[
+            {inline_data:{mime_type:mime,data:b64}},
+            {text:prompt}
+        ]}],
+        generationConfig:{maxOutputTokens:64,temperature:0}
+    };
+    var r=await fetch(_GBASE+'/v1beta/models/'+_GMID+':generateContent?key='+encodeURIComponent(apiKey),
+                      {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
     if(!r.ok){var e=await r.json().catch(function(){return{};});throw new Error((e.error&&e.error.message)||'Gemini error '+r.status);}
-    var d=await r.json(); return d.candidates[0].content.parts[0].text||'';
+    var d=await r.json();
+    return (d.candidates&&d.candidates[0]&&d.candidates[0].content&&d.candidates[0].content.parts[0].text)||'';
 }
+/* GPT-4o: audio input natively via chat/completions — same one-round-trip as Gemini.
+   Uses gpt-4o-audio-preview which accepts base64 audio in the message content.
+   Prompt forbids Chinese characters and English so it outputs raw pinyin only. */
+async function _openAIPinyinFromAudio(blob,mime,apiKey){
+    var b64=await blobToBase64(blob);
+    var fmt=mime.includes('mp4')?'mp4':mime.includes('ogg')?'ogg':mime.includes('wav')?'wav':'webm';
+    var prompt=
+        'Audio contains one Chinese chess move spoken in Mandarin.\n'+
+        'Output ONLY the Mandarin pinyin (no tones, lowercase, space-separated).\n'+
+        'Rules:\n'+
+        '\u2022 Do NOT output Chinese characters or English words.\n'+
+        '\u2022 Do NOT correct or interpret \u2014 pure phonetics only.\n'+
+        '\u2022 Output exactly the syllables you hear, e.g.:\n'+
+        '    pao er ping wu\n'+
+        '    qian che jin er\n'+
+        '    ma qi jin ba\n'+
+        '    hou pao ping wu';
+    var body={
+        model:'gpt-4o-audio-preview',
+        messages:[{role:'user',content:[
+            {type:'input_audio',input_audio:{data:b64,format:fmt}},
+            {type:'text',text:prompt}
+        ]}],
+        max_tokens:64,
+        store:false
+    };
+    var r=await fetch('https://api.openai.com/v1/chat/completions',
+                      {method:'POST',headers:{Authorization:'Bearer '+apiKey,'Content-Type':'application/json'},body:JSON.stringify(body)});
+    if(!r.ok){var e=await r.json().catch(function(){return{};});throw new Error((e.error&&e.error.message)||'OpenAI error '+r.status);}
+    var d=await r.json();
+    return (d.choices&&d.choices[0]&&d.choices[0].message&&d.choices[0].message.content)||'';
+}
+/* o3 fallback: Whisper (language:'zh' forced) → text → GPT converts to pinyin.
+   Whisper still does some correction internally but zh-forcing prevents English mixing.
+   o3 does not support audio input directly. */
 async function _whisperTranscribe(blob,mType,apiKey){
     var ext='webm'; if(mType.includes('mp4'))ext='mp4'; else if(mType.includes('ogg'))ext='ogg';
-    var form=new FormData(); form.append('file',blob,'audio.'+ext); form.append('model','whisper-1'); form.append('response_format','text');
+    var form=new FormData();
+    form.append('file',blob,'audio.'+ext);
+    form.append('model','whisper-1');
+    form.append('language','zh'); /* force Chinese — prevents English phoneme fallback */
+    form.append('response_format','text');
     var r=await fetch('https://api.openai.com/v1/audio/transcriptions',{method:'POST',headers:{Authorization:'Bearer '+apiKey},body:form});
     if(!r.ok){var e=await r.json().catch(function(){return{};});throw new Error((e.error&&e.error.message)||'Whisper error '+r.status);}
     return (await r.text()).trim();
+}
+/* interpretMoveFromAudio: top-level orchestrator — audio blob → board move.
+   Gemini : 1 round-trip  (audio → pinyin directly).
+   gpt-4o : 1 round-trip  (audio → pinyin directly via audio-preview model).
+   o3     : 2 round-trips (Whisper → zh text → o3 → pinyin) — o3 has no audio input. */
+async function interpretMoveFromAudio(blob,mimeType,model,apiKey){
+    var mime=(mimeType||'').split(';')[0].trim()||'audio/webm';
+    var pinyinStr;
+    if(model==='gemini'){
+        pinyinStr=await _geminiPinyinFromAudio(blob,mime,apiKey);
+    } else if(model==='gpt4o'){
+        pinyinStr=await _openAIPinyinFromAudio(blob,mime,apiKey);
+    } else {
+        /* o3: Whisper → text → o3 pinyin conversion */
+        var text=await _whisperTranscribe(blob,mime,apiKey);
+        if(!text||!text.trim()) throw new Error('未检测到语音');
+        return await interpretMove(text.trim(),model,apiKey);
+    }
+    return _parsePinyin(pinyinStr,GSTATE.board,GSTATE.userColor);
 }
 /* ══════════════════════════════════════════
    APPROACH B: AI → pinyin → LOCAL PARSE
