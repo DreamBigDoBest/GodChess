@@ -1137,8 +1137,12 @@ document.getElementById('btn-exit-cancel').addEventListener('click', function() 
 /* Exit overlay: Confirm — save & exit (stub, real save in Step 14) */
 document.getElementById('btn-exit-confirm').addEventListener('click', function() {
     document.getElementById('overlay-exit').classList.add('hidden');
+    /* Also close overlays that may still be open (AI thinking, voice API in-flight) */
+    document.getElementById('overlay-thinking').classList.add('hidden');
+    document.getElementById('overlay-voice').classList.add('hidden');
     if (GSTATE.gameStatus === 'playing') {
         /* Clean up voice recording & reveal timer before leaving */
+        _recSessionId++; // invalidate stale voice callbacks
         if(GSTATE.isRecording){
             GSTATE.isRecording=false;
             _recFinal='';
@@ -1618,6 +1622,7 @@ function speak(text){
 ══════════════════════════════════════════ */
 function startGame(){
     /* ── Cleanup from any previous game ── */
+    _recSessionId++; // invalidate any stale voice callbacks from the previous game
     if(GSTATE.isRecording){
         GSTATE.isRecording=false;
         _recFinal='';
@@ -1695,12 +1700,54 @@ function executeMove(mv,isAI){
     if(GSTATE.turn===GSTATE.aiColor&&GSTATE.gameStatus==='playing') setTimeout(doAiMove,500);
 }
 
+/* Opening book — first-move variety.
+   Without this, pure evaluation at shallow depth tends to find the same
+   repetitive first move (e.g. cannon captures horse via platform on col 1/7).
+   Picks randomly from standard Xiangqi opening theory so each game feels different.
+
+   Verified start-position coordinates (0-indexed):
+   RED  (rows 7-9, bottom): 炮@[7,1],[7,7]  馬@[9,1],[9,7]  象@[9,2],[9,6]
+   BLACK (rows 0-2, top  ): 炮@[2,1],[2,7]  馬@[0,1],[0,7]  象@[0,2],[0,6] */
+function _openingMove(board,aiColor){
+    var isRed=aiColor==='red';
+    var book=isRed
+        ?[ [7,7,7,4], // 炮二平五  right cannon → center
+           [7,1,7,4], // 炮八平五  left cannon  → center
+           [9,7,7,6], // 马二进三  right horse  → [7,6]
+           [9,1,7,2], // 马八进七  left horse   → [7,2]
+           [9,6,7,4], // 相三进五  right elephant → center
+           [9,2,7,4]  // 相七进五  left elephant  → center
+         ]
+        :[ [2,7,2,4], // 炮八平五  right cannon → center
+           [2,1,2,4], // 炮二平五  left cannon  → center
+           [0,7,2,6], // 马八进七  right horse  → [2,6]
+           [0,1,2,2], // 马二进三  left horse   → [2,2]
+           [0,6,2,4], // 象七进五  right elephant → center
+           [0,2,2,4]  // 象三进五  left elephant  → center
+         ];
+    /* Cross-check against actual legal moves (guards against future board changes) */
+    var legal=legalMoves(board,aiColor);
+    var valid=book.filter(function(mv){
+        return legal.some(function(lm){
+            return lm[0]===mv[0]&&lm[1]===mv[1]&&lm[2]===mv[2]&&lm[3]===mv[3];
+        });
+    });
+    if(!valid.length) return null;
+    return valid[Math.floor(Math.random()*valid.length)];
+}
+
 function doAiMove(){
     if(GSTATE.gameStatus!=='playing'||GSTATE.turn!==GSTATE.aiColor) return;
     document.getElementById('overlay-thinking').classList.remove('hidden');
     setTimeout(function(){
+        /* Re-check: game may have been resigned/ended in the 30ms window */
+        if(GSTATE.gameStatus!=='playing'||GSTATE.turn!==GSTATE.aiColor){
+            document.getElementById('overlay-thinking').classList.add('hidden'); return;
+        }
         try{
-            var best=findBestMove(GSTATE.board,GSTATE.aiColor,GSTATE.level);
+            /* First move: use opening book for variety; fall back to engine if needed */
+            var best=(GSTATE.moveCount===0?_openingMove(GSTATE.board,GSTATE.aiColor):null)
+                     ||findBestMove(GSTATE.board,GSTATE.aiColor,GSTATE.level);
             document.getElementById('overlay-thinking').classList.add('hidden');
             if(best) animatePieceMove(best,function(){ executeMove(best,true); });
             else endGame(GSTATE.userColor,'stalemate');
@@ -1713,7 +1760,13 @@ function doAiMove(){
 
 function endGame(winner,reason){
     if(GSTATE.gameStatus==='ended') return; // guard against double-call
+    /* Close any overlays that may be open (thinking, voice, exit-confirm) so they
+       don't bleed onto the game-over screen or the setup screen after exit. */
+    document.getElementById('overlay-thinking').classList.add('hidden');
+    document.getElementById('overlay-voice').classList.add('hidden');
+    document.getElementById('overlay-exit').classList.add('hidden');
     /* Stop any active voice recording immediately */
+    _recSessionId++; // invalidate stale voice callbacks before stopping
     if(GSTATE.isRecording){
         GSTATE.isRecording=false;
         _recFinal='';
@@ -1845,16 +1898,24 @@ function setVoiceStatus(state,text){
 var _SR=window.SpeechRecognition||window.webkitSpeechRecognition||null;
 var _recognition=null;
 var _recFinal='';
-async function startVoiceRec(){
+/* _recSessionId: incremented on every start/stop so stale onend/onerror callbacks
+   from a previous session can detect they are stale and exit immediately.
+   Root-cause fix: without this, a stopped session's onend fires AFTER the new
+   session has already begun, sees GSTATE.isRecording=true, and crashes it. */
+var _recSessionId=0;
+function startVoiceRec(){
     if(GSTATE.isRecording) return;
     if(!_SR){ showToast('Browser speech recognition not supported. Use Chrome/Edge.',4000); return; }
     _recFinal='';
-    _recognition=new _SR();
-    _recognition.lang='zh-CN';
-    _recognition.continuous=true;
-    _recognition.interimResults=true;
-    _recognition.maxAlternatives=1;
-    _recognition.onresult=function(e){
+    var mySession=++_recSessionId; // stamp for THIS recording lifetime
+    var rec=new _SR();
+    _recognition=rec;
+    rec.lang='zh-CN';
+    rec.continuous=true;
+    rec.interimResults=true;
+    rec.maxAlternatives=1;
+    rec.onresult=function(e){
+        if(mySession!==_recSessionId) return; // stale session — discard
         var fin='',interim='';
         for(var i=e.resultIndex;i<e.results.length;i++){
             if(e.results[i].isFinal) fin+=e.results[i][0].transcript;
@@ -1864,16 +1925,18 @@ async function startVoiceRec(){
         var display=(_recFinal+interim).trim()||'…';
         setVoiceStatus('recording','🔴 '+display+' | 再次点击停止');
     };
-    _recognition.onerror=function(e){
-        if(e.error==='no-speech') return; // ignore silence — will restart in onend
+    rec.onerror=function(e){
+        if(mySession!==_recSessionId) return; // stale session — discard
+        if(e.error==='no-speech') return; // silence — will restart in onend
         GSTATE.isRecording=false;
         setVoiceStatus('err','语音识别错误: '+e.error);
-        setTimeout(function(){setVoiceStatus('idle');},3000);
+        setTimeout(function(){ if(mySession===_recSessionId) setVoiceStatus('idle'); },3000);
     };
-    _recognition.onend=function(){
+    rec.onend=function(){
+        if(mySession!==_recSessionId) return; // stale session — do NOT restart or process
         if(GSTATE.isRecording){
-            // Browser auto-ended (silence timeout) — restart to keep listening
-            try{ _recognition.start(); }catch(_e){
+            // Browser auto-ended (silence timeout) — restart the SAME session
+            try{ rec.start(); }catch(_e){
                 GSTATE.isRecording=false;
                 if(_recFinal.trim()) processTranscript(_recFinal.trim());
                 else setVoiceStatus('idle');
@@ -1881,14 +1944,21 @@ async function startVoiceRec(){
         }
     };
     GSTATE.isRecording=true;
-    try{ _recognition.start(); }catch(e){ GSTATE.isRecording=false; showToast('无法启动语音识别: '+e.message,3000); return; }
+    try{ rec.start(); }catch(e){
+        GSTATE.isRecording=false;
+        _recSessionId++; // invalidate immediately so no callbacks fire
+        showToast('无法启动语音识别: '+e.message,3000); return;
+    }
     playTone(880,0.12,'sine'); // start beep
     setVoiceStatus('recording');
 }
 function stopVoiceRec(){
     if(!GSTATE.isRecording||!_recognition) return;
+    _recSessionId++; // ← must come FIRST: invalidates ALL pending onend/onerror/onresult
     GSTATE.isRecording=false;
-    try{ _recognition.stop(); }catch(_){}
+    var rec=_recognition;
+    _recognition=null;
+    try{ rec.stop(); }catch(_){}
     playTone(440,0.14,'sine'); // stop beep (lower pitch)
     var text=_recFinal.trim();
     _recFinal='';
@@ -1987,34 +2057,159 @@ async function _whisperTranscribe(blob,mType,apiKey){
     if(!r.ok){var e=await r.json().catch(function(){return{};});throw new Error((e.error&&e.error.message)||'Whisper error '+r.status);}
     return (await r.text()).trim();
 }
+/* ══════════════════════════════════════════
+   APPROACH B: AI → pinyin → LOCAL PARSE
+   AI does one simple job: STT characters → pinyin syllables.
+   Local engine does everything else deterministically.
+══════════════════════════════════════════ */
+
+/* Pinyin syllable → chess token lookup.
+   Fields: d=disambiguation, p=piece(P.*), c=col(1-9), a=action(进平退)
+   Dual-type entries (e.g. si:{p,c}) are resolved by grammar position. */
+var _PY={};
+(function(t){
+    function a(s,o){s.forEach(function(k){t[k]=t[k]?Object.assign({},t[k],o):Object.assign({},o);});}
+    // DISAMBIGUATION
+    a(['qian','qia'],           {d:'前'});
+    a(['hou','ho'],             {d:'后'});
+    a(['zhong','zho','zong'],   {d:'中'});
+    // PIECES (unambiguous)
+    a(['che','ce','ju'],        {p:P.R});   // 车 Rook
+    a(['pao','pa','bao'],       {p:P.C});   // 炮 Cannon
+    a(['ma','mo'],              {p:P.H});   // 马 Horse
+    a(['xiang','xia','xian'],   {p:P.E});   // 象/相 Elephant
+    a(['shuai','shua'],         {p:P.K});   // 帅 Red-King
+    a(['jiang','jia','jian'],   {p:P.K});   // 将 Black-King
+    a(['zu','cu'],              {p:P.PW});  // 卒 Black-Pawn
+    // DUAL — position in grammar resolves ambiguity
+    a(['bing','bin'],           {p:P.PW, a:'平'}); // piece-pos→兵  |  action-pos→平
+    a(['shi','si'],             {p:P.A,  c:4});    // piece-pos→士  |  col-pos→四
+    // COLUMNS 1-9
+    a(['yi'],                   {c:1});
+    a(['er','ar'],              {c:2});
+    a(['san','sa'],             {c:3});
+    // four (4) handled above via shi/si dual entry
+    a(['wu'],                   {c:5});
+    a(['liu','lu','lv'],        {c:6});
+    a(['qi'],                   {c:7});  // 七 — no piece sounds like qi
+    a(['ba'],                   {c:8});
+    a(['jiu'],                  {c:9});
+    // ACTIONS
+    a(['jin','jing'],           {a:'进'});
+    a(['ping','pi'],            {a:'平'});
+    a(['tui','tu'],             {a:'退'});
+})(_PY);
+
+/* Strip Mandarin tone diacritics so AI output with tones still matches the table */
+function _stripTones(s){
+    return s.replace(/[āáǎà]/g,'a').replace(/[ēéěè]/g,'e')
+            .replace(/[īíǐì]/g,'i').replace(/[ōóǒò]/g,'o')
+            .replace(/[ūúǔù]/g,'u').replace(/ü/g,'u');
+}
+
+/* Notation column (1-9) → board column index (0-8) */
+function _nc2b(n,isRed){return isRed?(9-n):(n-1);}
+
+/* Parse AI-produced pinyin syllables into board coordinates.
+   Grammar (always 4 syllables):
+     Format A  [前/后/中] [piece] [action] [toVal]    — disambiguation, no explicit fromCol
+     Format B  [piece] [fromCol] [action] [toVal]     — explicit fromCol, no disambiguation
+   Dual-type tokens (bing, si/shi) resolved by their position in the grammar.
+   Returns {move:[fr,fc,tr,tc]} or {error:'reason'} */
+function _parsePinyin(pinyinStr,board,userColor){
+    var isRed=userColor==='red';
+    var syls=_stripTones(pinyinStr.toLowerCase())
+                .replace(/[^a-z\s]/g,' ').trim().split(/\s+/).filter(Boolean);
+    if(syls.length<3) return {error:'音节不足('+syls.length+')'};
+
+    var tok=syls.map(function(s){return _PY[s]||{};});
+    var dis=null,piece=null,fromNCol=null,action=null,toVal=null;
+
+    if(tok[0].d!==undefined){
+        /* ── Format A: [dis][piece][action][toVal] ── */
+        if(syls.length<4) return {error:'缺少参数'};
+        dis    =tok[0].d;
+        piece  =tok[1].p!==undefined?tok[1].p:null;  // piece position → use .p
+        action =tok[2].a!==undefined?tok[2].a:null;  // action position → use .a
+        toVal  =tok[3].c!==undefined?tok[3].c:null;  // toVal position  → use .c
+    } else {
+        /* ── Format B: [piece][fromCol][action][toVal] ── */
+        piece   =tok[0].p!==undefined?tok[0].p:null; // piece position → use .p
+        fromNCol=tok[1].c!==undefined?tok[1].c:null; // col position   → use .c (si→4 not 士)
+        action  =syls.length>2?(tok[2].a!==undefined?tok[2].a:null):null;
+        toVal   =syls.length>3?(tok[3].c!==undefined?tok[3].c:null):null;
+    }
+
+    if(!piece)       return {error:'未识别棋子'};
+    if(!action)      return {error:'未识别动作'};
+    if(toVal===null) return {error:'未识别目标位置'};
+
+    /* ── Find pieces on board ── */
+    var pv=(isRed?1:-1)*piece;
+    var cands=[];
+    for(var r=0;r<10;r++) for(var c=0;c<9;c++) if(board[r][c]===pv) cands.push({r:r,c:c});
+    if(!cands.length) return {error:'棋盘上无该棋子'};
+
+    /* ── Select piece by fromCol or disambiguation ── */
+    var sel;
+    if(dis){
+        /* Sort front-first (closer to opponent) */
+        cands.sort(function(a,b){return isRed?a.r-b.r:b.r-a.r;});
+        if(dis==='前')      sel=cands[0];
+        else if(dis==='后') sel=cands[cands.length-1];
+        else                sel=cands.length>=3?cands[1]:cands[0]; // 中
+        if(!sel) return {error:'无法定位'+dis+'棋子'};
+    } else {
+        if(fromNCol===null) return {error:'未识别起始列'};
+        var fbc=_nc2b(fromNCol,isRed);
+        var atCol=cands.filter(function(p){return p.c===fbc;});
+        if(!atCol.length) return {error:'列'+fromNCol+'无该棋子'};
+        /* If two pieces share a column (rare), pick the front one */
+        atCol.sort(function(a,b){return isRed?a.r-b.r:b.r-a.r;});
+        sel=atCol[0];
+    }
+
+    /* ── Match legal move by action + toVal ── */
+    var toBC=_nc2b(toVal,isRed);
+    var fwd=isRed?-1:1;
+    /* Jumping pieces specify destination column; sliding pieces specify steps */
+    var isJumper=(piece===P.H||piece===P.E||piece===P.A||piece===P.K);
+    var legal=userLegalMoves(board,userColor).filter(function(mv){
+        return mv[0]===sel.r&&mv[1]===sel.c;
+    });
+    var matched=legal.filter(function(mv){
+        var dr=mv[2]-sel.r;
+        if(action==='平') return mv[2]===sel.r&&mv[3]===toBC;
+        var fwdOk=(action==='进')?(dr*fwd>0):(dr*fwd<0);
+        if(!fwdOk) return false;
+        return isJumper?mv[3]===toBC:Math.abs(dr)===toVal;
+    });
+    if(!matched.length) return {error:'走法不合规'};
+    return {move:[matched[0][0],matched[0][1],matched[0][2],matched[0][3]]};
+}
+
 async function interpretMove(transcript,model,apiKey){
-    var boardDesc=[]; var b=GSTATE.board;
-    for(var r=0;r<10;r++) for(var c=0;c<9;c++) if(b[r][c]) boardDesc.push(pieceChar(b[r][c])+'('+(b[r][c]>0?'Red':'Black')+')['+r+','+c+']');
-    var uName=GSTATE.userColor==='red'?'Red(红方)':'Black(黑方)';
-    var colDesc=GSTATE.userColor==='red'
-        ?'Red (bottom view): 一=col8,二=col7,三=col6,四=col5,五=col4,六=col3,七=col2,八=col1,九=col0; Advance(进)=row decreases, Retreat(退)=row increases.'
-        :'Black (top view): 1=col0,2=col1,...,9=col8; Advance(进)=row increases, Retreat(退)=row decreases.';
-    var pinyinMap='PINYIN FUZZY MAPPING (speech-to-text may produce phonetically similar chars or wrong characters):\n'+
-        'PIECES: pao/pa/跑/炮/抛→炮, che/ce/车/扯→车, ma/马/妈→马, bin/bi/bing/兵→兵, zu/chu/cu/卒→卒, shuai/帅→帅, jiang/将→将, xiang/象/相→象/相, shi/si/士/仕→士/仕\n'+
-        'POSITIONS: yi/一/衣/伊→一, er/二/而/饿/俄→二, sa/san/三→三, si/四/死/是/shi→四, wu/五/午→五, liu/六/流/lv→六, qi/七/期→七, ba/八/把/爸→八, jiu/九/就/久/ji→九\n'+
-        'ACTIONS: jin/jing/ji/进/近→进(advance), ping/bing/pi/bi/平→平(lateral), tui/tu/退→退(retreat)\n'+
-        'EXAMPLE: "跑饿皮就" sounds like "pao er ping jiu" → 炮二平九\n'+
-        'EXAMPLE: "奥恶评估" sounds like "ao e ping gu" → 炮二平五 (ao≈pao, e≈er, ping=平, gu≈wu)';
-    var prompt='You are a Xiangqi (Chinese Chess) move interpreter.\n'+
-        'Player: '+uName+'\n'+colDesc+'\n'+
-        'Board state: '+boardDesc.join(', ')+'\n\n'+
-        pinyinMap+'\n\n'+
-        'Player said (imperfect speech-to-text output): "'+transcript+'"\n\n'+
-        'Task: Decode what chess move the player intended using the pinyin fuzzy mapping.\n'+
-        'Cross-reference with board state to select the most plausible piece of the player\'s color.\n'+
-        'Return ONLY valid JSON (absolutely no markdown, no explanation):\n'+
-        '{"move":[fromRow,fromCol,toRow,toCol]} — 0-indexed, row 0-9, col 0-8\n'+
-        '{"error":"short reason"} — only if truly uninterpretable';
-    var resp=model==='gemini'?await _geminiChat(prompt,apiKey):await _openAIChat(model==='gpt4o'?'gpt-4o':'o3',prompt,apiKey);
-    try{ var m=resp.match(/\{[\s\S]*?\}/); if(!m) throw 0; return JSON.parse(m[0]); }catch(_){ return {error:'无法解析'}; }
+    /* Step 1 — AI converts STT characters → pinyin syllables.
+       This is a simple phonetics task (no chess knowledge needed) → very reliable. */
+    var prompt=
+        'Convert each Chinese character to its Mandarin pinyin (no tones, lowercase).\n'+
+        'Output ONLY space-separated syllables. No explanation, no punctuation.\n'+
+        'Examples:\n'+
+        '  扯旧瓶巴  → che jiu ping ba\n'+
+        '  前车进二  → qian che jin er\n'+
+        '  后炮平五  → hou pao ping wu\n'+
+        '  士四退一  → shi si tui yi\n'+
+        '  马七进八  → ma qi jin ba\n'+
+        '  前马进七  → qian ma jin qi\n'+
+        'Input: "'+transcript+'"';
+    var resp=model==='gemini'
+        ?await _geminiChat(prompt,apiKey)
+        :await _openAIChat(model==='gpt4o'?'gpt-4o':'o3',prompt,apiKey);
+    /* Step 2 — Local parse: pinyin syllables → board coordinates */
+    return _parsePinyin(resp,GSTATE.board,GSTATE.userColor);
 }
 async function _geminiChat(prompt,apiKey){
-    var body={contents:[{parts:[{text:prompt}]}],generationConfig:{maxOutputTokens:128,temperature:0}};
+    var body={contents:[{parts:[{text:prompt}]}],generationConfig:{maxOutputTokens:256,temperature:0}};
     var r=await fetch(_GBASE+'/v1beta/models/'+_GMID+':generateContent?key='+encodeURIComponent(apiKey),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
     if(!r.ok){var e=await r.json().catch(function(){return{};});throw new Error((e.error&&e.error.message)||'Gemini error '+r.status);}
     var d=await r.json(); return d.candidates[0].content.parts[0].text||'';
