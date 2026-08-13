@@ -617,6 +617,29 @@
         border-bottom-color: #3a2810;
     }
     .logo { background: linear-gradient(130deg, #d07030 30%, #e8a030); -webkit-background-clip: text; background-clip: text; -webkit-text-fill-color: transparent; }
+    /* Full Chinese chess warm palette for setup screen */
+    #screen-setup { background: linear-gradient(160deg, #0e0a05 0%, #140d06 100%); }
+    #screen-setup .setup-body { background: linear-gradient(160deg, #0e0a05 0%, #140d06 100%); }
+    #screen-setup .settings-card { background: #181106; border-color: #3a2810; }
+    #screen-setup .section-label { color: #8a6830; }
+    #screen-setup .btn-pill { background: #1e1508; border-color: #3a2810; color: #9a7840; }
+    #screen-setup .btn-pill.active { background: linear-gradient(135deg, #8a2a0c 0%, #c04020 100%); border-color: #c04020; color: #fff; }
+    #screen-setup .btn-pill:hover:not(.active) { background: #261a08; color: #c09050; }
+    #screen-setup .model-select { background-color: #1e1508; border-color: #3a2810; color: #c0a060; }
+    #screen-setup .model-select option { background: #1e1508; color: #c0a060; }
+    #screen-setup .api-key-input { background: #1e1508; border-color: #3a2810; color: #c0a060; }
+    #screen-setup .api-key-input::placeholder { color: #5a4020; }
+    #screen-setup .btn-history { background: #1e1508; border-color: #3a2810; color: #9a7840; }
+    #screen-setup .btn-history:hover { background: #261a08; border-color: #8a5020; color: #c09050; }
+    #screen-setup .btn-start { background: linear-gradient(135deg, #7a2008 0%, #b83018 60%, #8a2408 100%); box-shadow: 0 4px 20px rgba(160,40,20,.35); }
+    #screen-setup .btn-start:hover { opacity: 1; box-shadow: 0 6px 28px rgba(180,50,20,.5); transform: translateY(-1px); }
+    /* How-to card */
+    .howto-card { background: #181106; border: 1px solid #3a2810; border-left: 3px solid #8a4018; border-radius: var(--r); padding: 14px 16px; }
+    .howto-steps { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
+    .howto-step { display: flex; align-items: flex-start; gap: 8px; font-size: 12px; color: #9a7840; line-height: 1.5; }
+    .howto-num { flex-shrink: 0; font-size: 11px; font-weight: 700; color: #c06030; min-width: 16px; }
+    .howto-examples { display: flex; flex-wrap: wrap; gap: 6px; padding-left: 24px; margin-top: 2px; }
+    .howto-eg { padding: 3px 10px; border-radius: 12px; background: rgba(138,64,24,.15); border: 1px solid #5a3010; font-size: 12px; color: #c09050; font-family: serif; letter-spacing: .5px; }
 
     </style>
 </head>
@@ -754,6 +777,31 @@
                 <line x1="12" y1="16" x2="12.01" y2="16"/>
             </svg>
             <span id="setup-error-msg"></span>
+        </div>
+
+        <!-- How to speak -->
+        <div class="howto-card">
+            <div class="section-label">如何说出走法 · How to Speak</div>
+            <div class="howto-steps">
+                <div class="howto-step">
+                    <span class="howto-num">①</span>
+                    <span>点击棋盘 或按 🎤 开始录音，再次点击停止</span>
+                </div>
+                <div class="howto-step">
+                    <span class="howto-num">②</span>
+                    <span>说 <span style="color:#d07030;font-weight:700">引导词</span> + 走法，系统自动取后四字</span>
+                </div>
+                <div class="howto-examples">
+                    <span class="howto-eg">命 炮二平五</span>
+                    <span class="howto-eg">命 马七进六</span>
+                    <span class="howto-eg">命 前车进三</span>
+                    <span class="howto-eg">命 士四退五</span>
+                </div>
+                <div class="howto-step">
+                    <span class="howto-num">③</span>
+                    <span>走法确认后，对手自动应棋</span>
+                </div>
+            </div>
         </div>
 
     </div>
@@ -1632,7 +1680,8 @@ function startGame(){
         var _og=_mrRecorder; _mrRecorder=null;
         if(_og&&_og.state!=='inactive'){ try{_og.stop();}catch(_e){} }
     }
-    _voiceProcessing=false; // safety net: reset in case API call outlived the previous game{ clearInterval(GSTATE.revealTimer); GSTATE.revealTimer=null; }
+    _voiceProcessing=false; // safety net: reset in case API call outlived the previous game
+    if(GSTATE.revealTimer){ clearInterval(GSTATE.revealTimer); GSTATE.revealTimer=null; }
     var _rb=document.getElementById('btn-reveal');
     if(_rb){ _rb.textContent='👁 Reveal'; _rb.disabled=false; _rb.classList.remove('counting'); }
 
@@ -1701,8 +1750,10 @@ function executeMove(mv,isAI){
         var reason=isInCheck(b,GSTATE.turn)?'checkmate':'stalemate';
         endGame(winner,reason); return;
     }
-    if(isInCheck(b,GSTATE.turn)) speak('将军');
-    else if(isAI) speak(nota);
+    /* Announce AI move always. Append 将军 if the AI's move puts the user in check
+       — blind chess awareness for the human player only. When the user's move
+       checks the AI, no announcement is needed (the system already knows). */
+    if(isAI) speak(isInCheck(b,GSTATE.turn)?nota+'，将军':nota);
     if(GSTATE.turn===GSTATE.aiColor&&GSTATE.gameStatus==='playing') setTimeout(doAiMove,500);
 }
 
@@ -1920,6 +1971,7 @@ var _mrStream   = null;   // MediaStream from getUserMedia (keeps mic open)
 var _mrChunks   = [];     // buffered audio data
 var _mrMimeType = '';     // container format selected at startVoiceRec
 var _recSessionId = 0;    // session counter — see note above
+var _voiceIdleTimer = null; // cancelable timer for ok/err → idle transition
 
 async function startVoiceRec(){
     if(GSTATE.isRecording) return;
@@ -1928,6 +1980,9 @@ async function startVoiceRec(){
        1. Bump _recSessionId → silently cancel the in-flight API call
        2. Overwrite 'processing' status with 'recording' (confusing overlay state) */
     if(_voiceProcessing){ showToast('正在处理上一条指令，请稍候… Still processing',2000); return; }
+    /* Cancel any pending ok/err → idle timer from a previous clip so it cannot
+       fire mid-recording and flip the UI back to "idle" while recording is live */
+    clearTimeout(_voiceIdleTimer); _voiceIdleTimer=null;
     if(!window.MediaRecorder||!navigator.mediaDevices){
         showToast('此浏览器不支持录音 — 请使用Chrome/Edge/Safari',4000); return;
     }
@@ -2002,8 +2057,12 @@ async function processAudioBlob(blob,mimeType,session){
         }
         if(!result||result.error){
             var re=result?result.error:'无法理解';
-            setVoiceStatus('err','不合规: '+re); speak('不合规');
-            setTimeout(function(){setVoiceStatus('idle');},3000); return;
+            /* Distinguish recognition failure (syllable/token parsing) from board-logic failure */
+            var isRecogErr=/音节|缺少|未识别|未检测|无法理解/.test(re);
+            var isMoveErr=!isRecogErr&&(/走法|合规|合法/.test(re));
+            setVoiceStatus('err',isRecogErr?('指令不明 — '+re):('走法不合规 — '+re));
+            speak(isRecogErr?'错误指令':(isMoveErr?'错误走法':'无该棋子'));
+            clearTimeout(_voiceIdleTimer); _voiceIdleTimer=setTimeout(function(){setVoiceStatus('idle');},3000); return;
         }
         var mv=result.move;
         var legal=userLegalMoves(GSTATE.board,GSTATE.userColor);
@@ -2011,16 +2070,21 @@ async function processAudioBlob(blob,mimeType,session){
         for(var i=0;i<legal.length;i++){
             if(legal[i][0]===mv[0]&&legal[i][1]===mv[1]&&legal[i][2]===mv[2]&&legal[i][3]===mv[3]){ matched=legal[i]; break; }
         }
-        if(!matched){ setVoiceStatus('err','不合规 — 走法不符合规则'); speak('不合规'); setTimeout(function(){setVoiceStatus('idle');},3000); return; }
+        if(!matched){ setVoiceStatus('err','走法不合规 — 棋盘无此合法走法'); speak('错误走法'); clearTimeout(_voiceIdleTimer); _voiceIdleTimer=setTimeout(function(){setVoiceStatus('idle');},3000); return; }
         var nota=genNotation(GSTATE.board,mv[0],mv[1],mv[2],mv[3]);
         setVoiceStatus('ok','✓ '+nota);
         playTone(1320,0.18,'triangle');
-        setTimeout(function(){setVoiceStatus('idle');},2000);
+        clearTimeout(_voiceIdleTimer); _voiceIdleTimer=setTimeout(function(){setVoiceStatus('idle');},2000);
         animatePieceMove(matched,function(){ executeMove(matched,false); });
     }catch(err){
         document.getElementById('overlay-voice').classList.add('hidden');
-        setVoiceStatus('err','错误: '+(err.message||'处理失败'));
-        setTimeout(function(){setVoiceStatus('idle');},3000);
+        var em=err.message||'请重试';
+        /* No-speech and parse errors are user-facing recognition issues;
+           everything else (network, API, key) is a system error */
+        var isSpeechErr=em.includes('未检测到语音');
+        setVoiceStatus('err',isSpeechErr?('指令不明 — '+em):('系统错误 — '+em));
+        speak(isSpeechErr?'没有声音':'系统错误');
+        clearTimeout(_voiceIdleTimer); _voiceIdleTimer=setTimeout(function(){setVoiceStatus('idle');},3000);
     }finally{
         _voiceProcessing=false;
     }
@@ -2028,25 +2092,15 @@ async function processAudioBlob(blob,mimeType,session){
 function blobToBase64(blob){ return new Promise(function(res,rej){ var rd=new FileReader(); rd.onload=function(){res(rd.result.split(',')[1]);}; rd.onerror=rej; rd.readAsDataURL(blob); }); }
 var _GBASE='https://generativelanguage.googleapis.com';
 var _GMID='gemini-3.5-flash';
-/* Gemini: audio → pinyin in one round-trip — prompt forbids Chinese chars and
-   English so the model outputs raw phonetic syllables without 'correcting' them. */
-async function _geminiPinyinFromAudio(blob,mime,apiKey){
+/* Gemini step 1: audio → Chinese text transcription.
+   Simple transcription-only prompt — avoids the pinyin-format complexity
+   that caused attribute/param errors with the one-shot approach. */
+async function _geminiTranscribe(blob,mime,apiKey){
     var b64=await blobToBase64(blob);
-    var prompt=
-        'Audio contains one Chinese chess move spoken in Mandarin.\n'+
-        'Output ONLY the Mandarin pinyin of what you hear (no tones, lowercase, space-separated).\n'+
-        'Rules:\n'+
-        '• Do NOT output Chinese characters or English words.\n'+
-        '• Do NOT correct or interpret — pure phonetics only.\n'+
-        '• Output exactly the syllables you hear, e.g.:\n'+
-        '    pao er ping wu\n'+
-        '    qian che jin er\n'+
-        '    ma qi jin ba\n'+
-        '    hou pao ping wu';
     var body={
         contents:[{parts:[
             {inline_data:{mime_type:mime,data:b64}},
-            {text:prompt}
+            {text:'Transcribe the Mandarin Chinese speech in this audio. Output only the Chinese characters, nothing else.'}
         ]}],
         generationConfig:{maxOutputTokens:64,temperature:0}
     };
@@ -2103,23 +2157,17 @@ async function _whisperTranscribe(blob,mType,apiKey){
     return (await r.text()).trim();
 }
 /* interpretMoveFromAudio: top-level orchestrator — audio blob → board move.
-   Gemini : 1 round-trip  (audio → pinyin directly).
-   gpt-4o : 1 round-trip  (audio → pinyin directly via audio-preview model).
-   o3     : 2 round-trips (Whisper → zh text → o3 → pinyin) — o3 has no audio input. */
+   All models use the same 2-step pattern: audio → zh text → chat → pinyin.
+   Gemini : _geminiTranscribe (Gemini inline_data) → interpretMove (Gemini chat).
+   gpt-4o : _whisperTranscribe (OpenAI Whisper)   → interpretMove (gpt-4o chat).
+   o3     : _whisperTranscribe (OpenAI Whisper)   → interpretMove (o3 chat). */
 async function interpretMoveFromAudio(blob,mimeType,model,apiKey){
     var mime=(mimeType||'').split(';')[0].trim()||'audio/webm';
-    var pinyinStr;
-    if(model==='gemini'){
-        pinyinStr=await _geminiPinyinFromAudio(blob,mime,apiKey);
-    } else if(model==='gpt4o'){
-        pinyinStr=await _openAIPinyinFromAudio(blob,mime,apiKey);
-    } else {
-        /* o3: Whisper → text → o3 pinyin conversion */
-        var text=await _whisperTranscribe(blob,mime,apiKey);
-        if(!text||!text.trim()) throw new Error('未检测到语音');
-        return await interpretMove(text.trim(),model,apiKey);
-    }
-    return _parsePinyin(pinyinStr,GSTATE.board,GSTATE.userColor);
+    var text= model==='gemini'
+        ? await _geminiTranscribe(blob,mime,apiKey)
+        : await _whisperTranscribe(blob,mime,apiKey);
+    if(!text||!text.trim()) throw new Error('未检测到语音');
+    return await interpretMove(text.trim(),model,apiKey);
 }
 /* ══════════════════════════════════════════
    APPROACH B: AI → pinyin → LOCAL PARSE
@@ -2184,7 +2232,11 @@ function _parsePinyin(pinyinStr,board,userColor){
     var isRed=userColor==='red';
     var syls=_stripTones(pinyinStr.toLowerCase())
                 .replace(/[^a-z\s]/g,' ').trim().split(/\s+/).filter(Boolean);
-    if(syls.length<3) return {error:'音节不足('+syls.length+')'};
+    /* Always use the last 4 syllables — AI/STT may prepend filler or confirmation
+       words (e.g. the speaker says a lead-in syllable before the actual move).
+       A chess move token pattern is always exactly 4: [piece/dis][col][action][col]. */
+    if(syls.length>4) syls=syls.slice(syls.length-4);
+    if(syls.length<4) return {error:'音节不足('+syls.length+')'};
 
     var tok=syls.map(function(s){return _PY[s]||{};});
     var dis=null,piece=null,fromNCol=null,action=null,toVal=null;
@@ -2248,7 +2300,7 @@ function _parsePinyin(pinyinStr,board,userColor){
         if(!fwdOk) return false;
         return isJumper?mv[3]===toBC:Math.abs(dr)===toVal;
     });
-    if(!matched.length) return {error:'走法不合规'};
+    if(!matched.length) return {error:'无合法走法'};
     return {move:[matched[0][0],matched[0][1],matched[0][2],matched[0][3]]};
 }
 
@@ -2276,7 +2328,7 @@ async function _geminiChat(prompt,apiKey){
     var body={contents:[{parts:[{text:prompt}]}],generationConfig:{maxOutputTokens:256,temperature:0}};
     var r=await fetch(_GBASE+'/v1beta/models/'+_GMID+':generateContent?key='+encodeURIComponent(apiKey),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
     if(!r.ok){var e=await r.json().catch(function(){return{};});throw new Error((e.error&&e.error.message)||'Gemini error '+r.status);}
-    var d=await r.json(); return d.candidates[0].content.parts[0].text||'';
+    var d=await r.json(); return (d.candidates&&d.candidates[0]&&d.candidates[0].content&&d.candidates[0].content.parts[0].text)||'';
 }
 async function _openAIChat(mid,prompt,apiKey){
     var body={model:mid,messages:[{role:'user',content:prompt}],store:false};
